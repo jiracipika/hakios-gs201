@@ -149,21 +149,56 @@ m2ld_return_stub:
     str     x5, [x11, #0x830]
     str     x6, [x11, #0x838]
     str     x7, [x11, #0x840]
-    /* advance the ring headers past our record (both zones): start/size =
-       max(current, 0x900) so the next kernel appends after, not over, us */
-    ldr     w14, [x10, #4]
-    cmp     w14, #0x900
-    b.ge    6f
+    /* ring headers: start=0x900, size=0x900 UNCONDITIONALLY (both zones).
+       max() kept stale garbage (start=268808482) -> the next boot zapped
+       the ring -> no file ever. Unconditional values are always VALID:
+       the next boot adopts the ring as a 0x900-byte snapshot whose entire
+       content is our record, readable hours later. */
     movz    w14, #0x0900
     str     w14, [x10, #4]
     str     w14, [x10, #8]
-6:  ldr     w14, [x11, #4]
-    cmp     w14, #0x900
-    b.ge    7f
-    movz    w14, #0x0900
     str     w14, [x11, #4]
     str     w14, [x11, #8]
-7:
+    /* BAND-ENCODED REPORT: the plog writes above may drop (the ramoops
+       region may be secure/protected regardless of MMU state — no record
+       has ever survived). The reset timing carries the report:
+       reason==2 (checkpoint n) -> 512 + (n+1)*32 s;
+       reason==1 (exception)    -> (ESR.EC & 0x1f) * 8 s
+                                   + 64 s if the record write VERIFIED,
+                                      0 s if the readback mismatches (write
+                                      drops — protected region).
+       Bands: ~31 s base (incl. ~25 s Android) + delay. 1 s = 25 rounds. */
+    mov     w23, #0
+    cmp     x2, #2
+    b.ne    23f
+    add     w23, w3, #1
+    lsl     w23, w23, #3              /* (n+1)*8 units */
+    lsl     w23, w23, #2              /* *4 -> (n+1)*32 s */
+    mov     w24, #16                  /* +512 s: 16 units of 32 s */
+    add     w23, w23, w24, lsl #5
+    b       25f
+23: ubfx    w23, w3, #26, #5          /* ESR.EC & 0x1f */
+    lsl     w23, w23, #3              /* *8 s — clears the +-3 s noise */
+    /* verify the record write: read back the URET tag at pmsg+0x800 */
+    movz    x9, #0xf000
+    movk    x9, #0xfd5f, lsl #16
+    ldr     w10, [x9, #0x800]
+    movz    w11, #0x5255
+    movk    w11, #0x5455, lsl #16     /* "URET" */
+    cmp     w10, w11
+    b.eq    25f
+    mov     w24, #8                   /* +64 s: write did NOT land */
+    add     w23, w23, w24
+25: cbz     w23, 27f
+    /* delay: w23 units of 25 rounds (= w23 seconds) */
+    mov     w24, #25
+    mul     w23, w23, w24
+26: movz    x4, #0xe100
+    movk    x4, #0x5f5, lsl #16
+27: subs    x4, x4, #1
+    b.ne    27b
+    subs    w23, w23, #1
+    b.ne    26b
     /* preset recovery boot mode via EL3 (report regs already stored) */
     movz    x0, #0x0504
     movk    x0, #0x8200, lsl #16         /* SMC FID 0x82000504 */
