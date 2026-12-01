@@ -327,6 +327,48 @@ static int try_rw(uint64_t a)
     return v == w && fault_count() == c0;
 }
 
+/* fault-tolerant MMIO read (same skip-vector contract as try_map): returns 0
+ * on fault, with *out untouched — probes of unmapped space must not abort */
+static int probe_rd32(uint64_t a, uint32_t *out)
+{
+    uint64_t c0 = fault_count();
+    uint32_t v = 0;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a));
+    __asm__ volatile("" ::: "memory");
+    if (fault_count() != c0) return 0;
+    *out = v;
+    return 1;
+}
+
+/* live GICD base: Apple's t8015 arm-io map hardcodes 0x10400000 (arm-io
+ * +0x400000), but gs201's own DTB is interrupt-controller@5880000 (dtb/
+ * FACTS.md). Trust silicon over both: probe GICD_PIDR2 (base+0xFE8, arch
+ * revision in bits[7:4], 0x3 = GICv3) and GICD_PIDR4 (base+0xFD0, extra ID
+ * bits). Faults skip via the vectors; a failed probe never aborts. */
+static uint64_t gicd_base(void)
+{
+    static const uint64_t cands[2] = { 0x10400000ull, 0x5880000ull };
+    uint32_t pidr2 = 0, pidr4 = 0;
+    for (int i = 0; i < 2; i++) {
+        uint64_t b = cands[i];
+        int ok2 = probe_rd32(b + 0xFE8, &pidr2);
+        int ok4 = probe_rd32(b + 0xFD0, &pidr4);
+        /* GICv3 architecture revision in PIDR2[7:4]; PIDR4 low nibble is the
+         * APGS/extra-ID field, logged not required (implementation-defined) */
+        if (ok2 && (pidr2 >> 4) == 0x3) {
+            plog_str("gic base="); plog_hex(b);
+            plog_str(" pidr2=");   plog_hex(pidr2);
+            if (ok4) { plog_str(" pidr4="); plog_hex(pidr4); }
+            plog_str("\n");
+            return b;
+        }
+    }
+    plog_str("gic base=default pidr2="); plog_hex(pidr2);
+    plog_str(" pidr4=");                 plog_hex(pidr4);
+    plog_str("\n");
+    return 0x10400000ull;                /* the map m2ld has always used */
+}
+
 /* =====================================================================
  * GSPE payload: manifest + raw kernel Mach-O, built by mkpe-image.py
  * ===================================================================== */
@@ -504,7 +546,7 @@ static void build_nvram_image(uint8_t *image)
 
 static uint32_t build_apple_dt(uint64_t dt_pa, uint64_t pb, uint64_t memsize,
                                uint64_t mpidr, uint64_t cntfrq, uint64_t pram_pa,
-                               uint64_t rd_pa, uint64_t rd_span)
+                               uint64_t rd_pa, uint64_t rd_span, uint64_t gicd)
 {
     struct dt_writer w = { .base = (uint8_t *)(uintptr_t)dt_pa,
                            .cur = (uint8_t *)(uintptr_t)dt_pa, .depth = 0 };
@@ -595,7 +637,10 @@ static uint32_t build_apple_dt(uint64_t dt_pa, uint64_t pb, uint64_t memsize,
 
     dt_begin(&w, "arm-io");
     dt_prop_str(&w, "device_type", "panther");
-    uint64_t ranges[3] = { 0, 0x10000000, 0x10000000 };
+    /* identity child->parent map: gicd's reg is the absolute physical base
+     * (both probe candidates live below 0x10000000, so the old +0x10000000
+     * translation could never have reached the stock gs201 GICD anyway) */
+    uint64_t ranges[3] = { 0, 0, 0x100000000 };
     dt_prop(&w, "ranges", ranges, sizeof(ranges));
     dt_prop_u32(&w, "#address-cells", 2);
     dt_prop_u32(&w, "#size-cells", 2);
@@ -603,7 +648,9 @@ static uint32_t build_apple_dt(uint64_t dt_pa, uint64_t pb, uint64_t memsize,
     dt_begin(&w, "gic");
     dt_prop_str(&w, "device_type", "interrupt-controller");
     dt_prop_str(&w, "compatible", "arm,gic-v3");
-    uint64_t gic_reg[4] = { 0x400000, 0x10000, 0x440000, 0x400000 };
+    /* reg relative to the identity arm-io ranges, so the absolute address
+     * equals the detected base; GICD 64K, GICR at +0x400000 as before */
+    uint64_t gic_reg[4] = { gicd, 0x10000, gicd + 0x400000, 0x400000 };
     dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
     dt_end(&w);
 
@@ -999,8 +1046,9 @@ void m2ld_main(uint64_t ax0, uint64_t ax1, uint64_t self, uint64_t mpidr,
     uint64_t pram_pa = g_img_base + PRAM_OFF;
     memset((void *)(uintptr_t)pram_pa, 0, 0x80000);
     uint64_t dt_pa = kern_hi + rd_span;
+    uint64_t gicd = gicd_base();   /* probe before any DT bytes are written */
     uint32_t dt_len = build_apple_dt(dt_pa, pb, memsize, mpidr, frq, pram_pa,
-                                     rd_pa, rd_span);
+                                     rd_pa, rd_span, gicd);
     uint64_t ba_pa = (dt_pa + dt_len + PAGE16K - 1) & ~(PAGE16K - 1);
     uint64_t top = ba_pa + PAGE16K;
 
