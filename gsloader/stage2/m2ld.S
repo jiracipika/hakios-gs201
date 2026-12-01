@@ -125,7 +125,7 @@ m2ld_jump:
 m2ld_return_stub:
     msr     daifset, #0xf
     movz    x10, #0xf000
-    movk    x10, #0xfd3f, lsl #16         /* 0xfd3ff000 (console zone) */
+    movk    x10, #0xfd40, lsl #16         /* 0xfd400000 (console zone, BP4A ABL layout) */
     movz    w11, #0x5255
     movk    w11, #0x5455, lsl #16         /* "URET" */
     str     w11, [x10, #0x800]
@@ -137,9 +137,9 @@ m2ld_return_stub:
     str     x5, [x10, #0x830]
     str     x6, [x10, #0x838]
     str     x7, [x10, #0x840]
-    /* mirror the record into the pmsg zone (TWRP-exposed) */
+    /* mirror the record into the pmsg zone (recovery-exposed) */
     movz    x11, #0xf000
-    movk    x11, #0xfd5f, lsl #16         /* 0xfd5ff000 */
+    movk    x11, #0xfd60, lsl #16         /* 0xfd600000 */
     str     w11, [x11, #0x800]
     str     x0, [x11, #0x808]
     str     x1, [x11, #0x810]
@@ -181,7 +181,7 @@ m2ld_return_stub:
     lsl     w23, w23, #3              /* *8 s — clears the +-3 s noise */
     /* verify the record write: read back the URET tag at pmsg+0x800 */
     movz    x9, #0xf000
-    movk    x9, #0xfd5f, lsl #16
+    movk    x9, #0xfd60, lsl #16
     ldr     w10, [x9, #0x800]
     movz    w11, #0x5255
     movk    w11, #0x5455, lsl #16     /* "URET" */
@@ -189,8 +189,14 @@ m2ld_return_stub:
     b.eq    25f
     mov     w24, #8                   /* +64 s: write did NOT land */
     add     w23, w23, w24
-25: cbz     w23, 27f
-    /* delay: w23 units of 25 rounds (= w23 seconds) */
+25: bl      fb_plog_report            /* draw URET + log tail on the panel
+                                         (MMU may be off; physical addrs) */
+    movz    x10, #0xf000              /* C call clobbers caller-saved x10;
+                                         reload: 19: cleans via x10 */
+    movk    x10, #0xfd40, lsl #16
+    cbz     w23, 27f
+    /* delay: w23 units of 25 rounds (= w23 seconds) — the screen shows the
+       report for this whole band */
     mov     w24, #25
     mul     w23, w23, w24
 26: movz    x4, #0xe100

@@ -184,6 +184,148 @@ static void plog_dec(uint64_t v)
 }
 
 /* =====================================================================
+ * fb panel trace — blit the plog tail into ABL's framebuffer (32bpp,
+ * 1080x2400, plain DRAM). The ramoops region has never handed a record
+ * back on this firmware ("no record has ever survived" — the stub's own
+ * finding), but the panel is right there: draw the same text the rings
+ * carry. Works under ABL's identity map and from the return stub with
+ * the MMU off (every address used here is physical == virtual).
+ * Guarded by a fault-tolerant probe: if the first pixel write faults,
+ * drawing stays off and the wdt bands remain the only channel.
+ * ===================================================================== */
+#include "font8x8.h"
+
+static int g_fb_state;                 /* 0 unprobed, 1 ok, -1 unusable */
+
+static int fb_ready(void)
+{
+    if (g_fb_state) return g_fb_state > 0;
+    uint64_t c0 = fault_count();
+    *(volatile uint32_t *)(uintptr_t)FB_BASE = 0xff000000;
+    uint32_t rb = *(volatile uint32_t *)(uintptr_t)FB_BASE;
+    __asm__ volatile("" ::: "memory");
+    g_fb_state = (fault_count() == c0 && rb == 0xff000000) ? 1 : -1;
+    return g_fb_state > 0;
+}
+
+static uint32_t fb_cx, fb_cy;
+
+static void fb_px(uint32_t x, uint32_t y, uint32_t c)
+{
+    if (x >= FB_W || y >= FB_H) return;
+    *(volatile uint32_t *)(uintptr_t)(FB_BASE + (uint64_t)y * FB_PITCH
+                                      + (uint64_t)x * 4) = c;
+}
+
+static void fb_clear(void)
+{
+    for (uint32_t y = 0; y < FB_H; y++)
+        for (uint32_t x = 0; x < FB_W; x++)
+            fb_px(x, y, 0xff000000);
+}
+
+static void fb_char(char c)
+{
+    if (c == '\n') { fb_cx = 0; fb_cy += 16; return; }
+    const char *g = font8x8_basic[(unsigned char)c & 0x7f];
+    for (uint32_t ry = 0; ry < 8; ry++) {
+        uint8_t bits = (uint8_t)g[ry];
+        for (uint32_t rx = 0; rx < 8; rx++)
+            if (bits & (1u << rx))
+                for (uint32_t sy = 0; sy < 2; sy++)
+                    for (uint32_t sx = 0; sx < 2; sx++)
+                        fb_px(fb_cx + rx * 2 + sx, fb_cy + ry * 2 + sy,
+                              0xffffffff);
+    }
+    fb_cx += 16;
+}
+
+static void fb_text(const char *s)
+{
+    while (*s) fb_char(*s++);
+}
+
+static void fb_hex(uint64_t v)
+{
+    char t[19];
+    t[0] = '0'; t[1] = 'x';
+    for (int i = 0; i < 16; i++)
+        t[2 + i] = "0123456789abcdef"[(v >> ((15 - i) * 4)) & 0xf];
+    t[18] = 0;
+    fb_text(t);
+}
+
+/* title line + last 24 lines of the plog ring (console zone copy) */
+static void fb_frame_tail(const char *title)
+{
+    fb_clear();
+    fb_cx = 0; fb_cy = 0;
+    fb_text(title); fb_char('\n');
+    uint64_t z = plog_zones[0] ? plog_zones[0] : PLOG_BASE;
+    volatile uint32_t *b = (volatile uint32_t *)(uintptr_t)z;
+    volatile uint8_t *d = (volatile uint8_t *)(uintptr_t)(z + 12);
+    uint32_t sz = b[2];
+    if (sz > PLOG_CAP) sz = PLOG_CAP;
+    uint32_t nl = 0, cut = 0;
+    for (uint32_t i = sz; i > 0; i--)
+        if (d[i - 1] == '\n' && ++nl > 24) { cut = i; break; }
+    for (uint32_t i = cut; i < sz; i++) {
+        uint8_t c = d[i];
+        fb_char((c >= 32 && c < 127) ? (char)c : '.');
+        if (fb_cy >= FB_H - 16) break;
+    }
+    m2ld_clean(FB_BASE, (uint64_t)(fb_cy + 32) * FB_PITCH + 4096);
+}
+
+void fb_plog_frame(const char *title)
+{
+    if (!fb_ready()) return;
+    fb_frame_tail(title);
+}
+
+/* called from m2ld_return_stub's delay window (asm bl): render the URET
+   record the stub just wrote at plog+0x800 plus the loader log tail. The
+   MMU may be off; every address here is physical. Callee-saved regs only
+   on the asm side (x19-x28), so clobbering caller-saved is safe. */
+void fb_plog_report(void)
+{
+    if (!fb_ready()) return;
+    uint64_t z = plog_zones[0] ? plog_zones[0] : PLOG_BASE;
+    volatile uint32_t *r32 = (volatile uint32_t *)(uintptr_t)(z + 0x800);
+    volatile uint64_t *f = (volatile uint64_t *)(uintptr_t)(z + 0x808);
+    uint32_t tag = r32[0];
+    fb_clear();
+    fb_cx = 0; fb_cy = 0;
+    if (tag == 0x54555255u) {          /* the stub's URET tag constant */
+        fb_text("XNU RETURN\nreason=");
+        fb_hex(f[2]);
+        fb_text(f[2] == 1 ? " early-exc\n" : f[2] == 2 ? " checkpoint\n"
+                                                       : "\n");
+        fb_text("esr="); fb_hex(f[3]); fb_char('\n');
+        fb_text("elr="); fb_hex(f[4]); fb_char('\n');
+        fb_text("far="); fb_hex(f[5]); fb_char('\n');
+    } else {
+        fb_text("no URET record (tag ");
+        fb_hex(tag);
+        fb_text(")\n");
+    }
+    uint64_t pz = plog_zones[0] ? plog_zones[0] : PLOG_BASE;
+    volatile uint32_t *b = (volatile uint32_t *)(uintptr_t)pz;
+    uint32_t sz = b[2];
+    if (sz > PLOG_CAP) sz = PLOG_CAP;
+    uint32_t nl = 0, cut = 0;
+    volatile uint8_t *d = (volatile uint8_t *)(uintptr_t)(pz + 12);
+    for (uint32_t i = sz; i > 0; i--)
+        if (d[i - 1] == '\n' && ++nl > 14) { cut = i; break; }
+    for (uint32_t i = cut; i < sz; i++) {
+        uint8_t c = d[i];
+        fb_char((c >= 32 && c < 127) ? (char)c : '.');
+        if (fb_cy >= FB_H - 16) break;
+    }
+    m2ld_clean(FB_BASE, (uint64_t)(fb_cy + 32) * FB_PITCH + 4096);
+}
+
+/* =====================================================================
  * register helpers + watchdog
  * ===================================================================== */
 static inline uint32_t rd32(uint64_t a) { return *(volatile uint32_t *)(uintptr_t)a; }
@@ -736,6 +878,7 @@ static void build_el1_map(void)
 #endif
 static void die_instant(void)
 {
+    fb_plog_frame("M2LD ABORT\n");
     wdt_arm_instant(WDT_CL0);
     wdt_arm_instant(WDT_CL1);
     for (;;) __asm__ volatile("wfe");
@@ -745,12 +888,15 @@ static void die_instant(void)
    everything else instant (~30 s band) */
 static void die_window(uint64_t rate, uint64_t seconds)
 {
+    fb_plog_frame("M2LD ABORT (windowed)\n");
     wdt_arm_windowed(WDT_CL0, rate, seconds);
     wdt_arm_windowed(WDT_CL1, rate, seconds);
     for (;;) __asm__ volatile("wfe");
 }
 #define EXIT_AT(n) do { if (M2LD_EXIT_AT == (n)) { \
     plog_str("exit-at " #n "\n"); plog_sync(); die_instant(); } } while (0)
+void fb_plog_frame(const char *title);
+void fb_plog_report(void);
 extern char m2ld_return_stub[];   /* asm; XNU's XNULDRST slot br's here */
 
 static uint64_t g_img_base, g_self, g_pb;
@@ -926,6 +1072,7 @@ void m2ld_main(uint64_t ax0, uint64_t ax1, uint64_t self, uint64_t mpidr,
     plog_init();
     plog_reset();
     EXIT_AT(1);
+    fb_plog_frame("M2LD v1 enter\n");
     plog_str("M2LD v1\n");
     plog_str("self=");      plog_hex(self);
     plog_str("imgbase=");   plog_hex(g_img_base);
@@ -1142,6 +1289,7 @@ void m2ld_main(uint64_t ax0, uint64_t ax1, uint64_t self, uint64_t mpidr,
     EXIT_AT(7);
 
     plog_str("JUMP\n"); plog_sync();
+    fb_plog_frame("M2LD -> XNU\n");
     build_el1_map();
     m2ld_jump(h->entry_va + slide, ba_pa, g_l1_pa);
 
