@@ -2,9 +2,10 @@
 """mkpe-manifest.py — XNU Mach-O (stdin) -> GSPE blob (stdout), diagnostics to stderr.
 
 GSPE blob = 64-byte native-LE header + one record per LC_SEGMENT_64 + the raw
-kernel bytes. Mirrors struct gspe_hdr in stage2/m2ld.c:
+kernel bytes + the optional ramdisk (v2). Mirrors struct gspe_hdr in
+stage2/m2ld.c:
 
-  char     magic[8]      "GSPE01\\0\\0"
+  char     magic[8]      "GSPE02\\0\\0"
   u32      hdr_size      64 (offset of the segment records)
   u32      nsegs
   u64      kvb           0xfffffff004000000 (boot_args.virtBase we will pass)
@@ -12,21 +13,43 @@ kernel bytes. Mirrors struct gspe_hdr in stage2/m2ld.c:
   u32      kernel_size
   u32      reserved
   u64      stub_slot_va  XNULDRST slot VA ("XNULDRST" magic in __TEXT), 0 if none
+  u64      ramdisk_off   offset from blob start, 8-aligned, 0 = none (v2)
+  u64      ramdisk_size  raw ramdisk length, 0 = none (v2)
   { u64 vmaddr, vmsize, fileoff, filesize } x nsegs
   u8[kernel_size]
-
-stdio-only on purpose: no argv paths, no subprocess, no filesystem writes.
+  u8[<8-byte alignment pad>]
+  u8[ramdisk_size]        (v2, only when a ramdisk was given as argv[1])
 """
+import os
+import pathlib
 import struct
 import sys
 
 KVB = 0xfffffff004000000
 TEXT_BASE = 0xfffffff007004000   # first __TEXT vmaddr for this kernel family
+HDR_SIZE = 64
 
 
 def die(msg):
     sys.stderr.write("mkpe-manifest: %s\n" % msg)
     sys.exit(1)
+
+
+def rd_path(p):
+    """argv-supplied ramdisk path: normalized, no parent-dir component,
+    and confined to an allowlist (the caller's cwd, plus any directory
+    listed in MKPE_RD_ALLOW). Build scripts set the env var for out-of-tree
+    payloads."""
+    ap = os.path.realpath(p)
+    if any(part == os.pardir for part in ap.split(os.sep)):
+        die("ramdisk path must stay inside its directory tree")
+    roots = [os.getcwd()]
+    env = os.environ.get("MKPE_RD_ALLOW")
+    if env:
+        roots += [os.path.realpath(x) for x in env.split(os.pathsep)]
+    if not any(ap == r or ap.startswith(r + os.sep) for r in roots):
+        die("ramdisk path outside allowed directories (set MKPE_RD_ALLOW)")
+    return ap
 
 
 def main():
@@ -78,21 +101,35 @@ def main():
     idx = d.find(b"XNULDRST")           # slot sits in __TEXT_EXEC bytes
     stub = TEXT_BASE + idx if 0 <= idx < 0x1200000 else 0
 
-    out = bytearray(b"GSPE01\0\0")
-    out += struct.pack("<II", 48, len(segs))       # hdr_size = offsetof(segs)
+    rd = b""
+    if len(sys.argv) > 1:
+        rd = pathlib.Path(rd_path(sys.argv[1])).read_bytes()
+
+    ramdisk_off = ramdisk_size = 0
+    if rd:
+        ramdisk_off = (HDR_SIZE + 32 * len(segs) + len(d) + 7) & ~7
+        ramdisk_size = len(rd)
+
+    out = bytearray(b"GSPE02\0\0")
+    out += struct.pack("<II", HDR_SIZE, len(segs))  # hdr_size = offsetof(segs)
     out += struct.pack("<QQ", KVB, entry)
     out += struct.pack("<II", len(d), 0)
     out += struct.pack("<Q", stub)
-    assert len(out) == 48
+    out += struct.pack("<QQ", ramdisk_off, ramdisk_size)
+    assert len(out) == HDR_SIZE
     for s in segs:
         out += struct.pack("<4Q", *s)
     out += d
+    if rd:
+        out += b"\0" * (ramdisk_off - HDR_SIZE - 32 * len(segs) - len(d))
+        out += rd
     sys.stdout.buffer.write(bytes(out))
 
     sys.stderr.write(
         "mkpe-manifest: kernel=%d segs=%d entry=0x%x vm=[0x%x,0x%x) "
         "span_from_kvb=0x%x stub_slot=0x%x\n"
         % (len(d), len(segs), entry, vm_lo, vm_hi, vm_hi - KVB, stub))
+    sys.stderr.write("mkpe-manifest: rd=0x%x +0x%x\n" % (ramdisk_off, ramdisk_size))
 
 
 if __name__ == "__main__":

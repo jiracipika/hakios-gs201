@@ -4,14 +4,16 @@
 # Vehicle (silicon-proven shape): stock kernel bytes 0x0..0x10000 verbatim
 # (classic Image header + PE32+ headers for ABL's parser), zeros to the stock
 # PE SizeOfImage, plus:
-#   +0x0200000  GSPE blob   (mkpe-manifest.py: manifest + raw Mach-O)
-#   +0x1180000  pram        (XNU panic-log target, 512 KiB)
+#   +0x0800000  GSPE blob   (mkpe-manifest.py: manifest + raw Mach-O
+#                           + optional ramdisk record, GSPE02)
 #   +0x1c40000  stack top   (256 KiB down)
 #   +0x1d2a458  m2ld.bin    (our loader, at the stock AddressOfEntryPoint)
 # then lz4-legacy compress and splice into the stock 64MB AVB container
 # (same recipe as mkboot-gs201.sh) and verify the chain end to end.
 #
-# usage: mkpe-image.sh <kernel-macho> <stock-boot.img>
+# usage: mkpe-image.sh <kernel-macho> <stock-boot.img> [RD=<ramdisk-file>]
+#   RD may also come from the environment; it is appended to the GSPE blob
+#   as the v2 ramdisk record (0 = none).
 #   kernel default: /tmp/panther-kernel-bcm2837
 #   stock default:  the decoded rango boot.img
 set -euo pipefail
@@ -19,6 +21,7 @@ cd "$(dirname "$0")"
 
 KERN="${1:-/tmp/panther-kernel-bcm2837}"
 STOCK="${2:-/mnt/hdd2/stock/extract/rango-bp4a.251205.006/boot.img}"
+RD="${3:-${RD:-}}"
 LZ4="${LZ4:-$HOME/.local/bin/lz4}"
 NM="${NM:-nm}"
 
@@ -36,10 +39,26 @@ VBMETA_OFF_EXPECT=$((0x1068000))
 T=$(mktemp -d /tmp/mkpe-XXXXXX)
 trap 'rm -rf "$T"' EXIT
 
-# ---- 1) GSPE blob (manifest + raw kernel), diagnostics visible ----
-python3 mkpe-manifest.py < "$KERN" > "$T/gspe.bin" 2>"$T/gspe.info"
+# ---- 1) GSPE blob (manifest + raw kernel + optional ramdisk) ----
+[ -z "$RD" ] || [ -f "$RD" ] || { echo "RD not found: $RD"; exit 1; }
+export MKPE_RD_ALLOW="${MKPE_RD_ALLOW:-$([ -n "$RD" ] && dirname -- "$RD")}"
+if [ -n "$RD" ]; then
+  python3 mkpe-manifest.py "$RD" < "$KERN" > "$T/gspe.bin" 2>"$T/gspe.info"
+else
+  python3 mkpe-manifest.py < "$KERN" > "$T/gspe.bin" 2>"$T/gspe.info"
+fi
 cat "$T/gspe.info"
 grep -q "entry=0x" "$T/gspe.info" || { echo "manifest build failed"; exit 1; }
+RD_OFF_HEX=$(sed -n 's/.*rd=0x\([0-9a-f]*\) +0x\([0-9a-f]*\).*/\1/p' "$T/gspe.info" | head -1)
+RD_SZ_HEX=$(sed -n 's/.*rd=0x\([0-9a-f]*\) +0x\([0-9a-f]*\).*/\2/p' "$T/gspe.info" | head -1)
+[ -n "$RD_OFF_HEX" ] || { echo "manifest rd line missing"; exit 1; }
+RD_OFF=$((16#$RD_OFF_HEX))
+RD_SZ=$((16#$RD_SZ_HEX))
+if [ -n "$RD" ]; then
+  [ "$RD_SZ" -eq "$(wc -c < "$RD")" ] || { echo "manifest rd size $RD_SZ != $(wc -c < "$RD") B of $RD"; exit 1; }
+else
+  [ "$RD_SZ" -eq 0 ] || { echo "manifest carried rd +$RD_SZ without RD"; exit 1; }
+fi
 GSPE_SZ=$(wc -c < "$T/gspe.bin")
 GSPE_END=$((GSPE_OFF + GSPE_SZ))
 [ "$GSPE_END" -le $((PRAM_OFF)) ] || { echo "GSPE ($GSPE_SZ B) overruns pram at $PRAM_OFF"; exit 1; }
@@ -155,10 +174,19 @@ V=$(wc -c < "$T/v.bin")
 [ "$V" -eq $((SIZEOFIMG)) ] || { echo "CHAIN BROKEN: decompressed $V != $((SIZEOFIMG))"; exit 1; }
 [ "$(dd if="$T/v.bin" bs=1 skip=0 count=4 status=none | xxd -p)" = "$(dd if="$T/stock-k.bin" bs=1 skip=0 count=4 status=none | xxd -p)" ] \
   || { echo "CHAIN BROKEN: header magic mismatch"; exit 1; }
-[ "$(dd if="$T/v.bin" bs=1 skip=$((GSPE_OFF)) count=6 status=none)" = "GSPE01" ] \
-  || { echo "CHAIN BROKEN: no GSPE magic in vehicle"; exit 1; }
+[ "$(dd if="$T/v.bin" bs=1 skip=$((GSPE_OFF)) count=6 status=none)" = "GSPE02" ] \
+  || { echo "CHAIN BROKEN: no GSPE02 magic in vehicle"; exit 1; }
 VENTRY=$(od -An -tx8 -j $((GSPE_OFF+24)) -N8 "$T/v.bin" | tr -d ' ')
 [ "0x$VENTRY" = "0x$ENTRY" ] || { echo "CHAIN BROKEN: entry $VENTRY != $ENTRY"; exit 1; }
+VRD_OFF=$(od -An -tx8 -j $((GSPE_OFF+48)) -N8 "$T/v.bin" | tr -d ' ')
+VRD_SZ=$(od -An -tx8 -j $((GSPE_OFF+56)) -N8 "$T/v.bin" | tr -d ' ')
+[ "$((16#$VRD_OFF))" -eq "$((16#$RD_OFF_HEX))" ] || { echo "CHAIN BROKEN: ramdisk_off $VRD_OFF != $RD_OFF_HEX"; exit 1; }
+[ "$((16#$VRD_SZ))" -eq "$((16#$RD_SZ_HEX))" ] || { echo "CHAIN BROKEN: ramdisk_size $VRD_SZ != $RD_SZ_HEX"; exit 1; }
+if [ -n "$RD" ]; then
+  dd if="$T/v.bin" bs=1 skip=$((GSPE_OFF+RD_OFF)) count="$RD_SZ" status=none | cmp -s - "$RD" \
+    || { echo "CHAIN BROKEN: ramdisk bytes at GSPE_OFF+ramdisk_off differ from $RD"; exit 1; }
+  echo "rd OK +$RD_SZ"
+fi
 VOFF=$("$NM" stage2/m2ld.elf | awk '$3=="m2_vectors"{print $1}' | head -1)
 if [ -n "$VOFF" ]; then
   RUNT=$((AEP + 0x$VOFF))
@@ -170,5 +198,5 @@ fi
 diff <(dd if="$T/v.bin" bs=1 skip=$((AEP)) count=$(wc -c < stage2/m2ld.bin) status=none) stage2/m2ld.bin >/dev/null \
   || { echo "CHAIN BROKEN: m2ld blob mismatch"; exit 1; }
 
-echo "gspe: $GSPE_SZ B at +0x$(printf %x $GSPE_OFF) (ends 0x$(printf %x $GSPE_END)) entry=0x$ENTRY stub=0x${STUB:-0}"
+echo "gspe: $GSPE_SZ B at +0x$(printf %x $GSPE_OFF) (ends 0x$(printf %x $GSPE_END)) entry=0x$ENTRY stub=0x${STUB:-0} rd=0x$RD_OFF_HEX +0x$RD_SZ_HEX"
 echo "CHAIN OK -> panther-boot-avb-xnu.img ($(wc -c < panther-boot-avb-xnu.img) B, kernel $KSZ B lz4)"

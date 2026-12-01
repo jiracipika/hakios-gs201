@@ -29,7 +29,10 @@ static size_t strlen(const char *s);
 
 /* ---- vehicle layout (offsets from image base; code itself at AEP) ---- */
 #define AEP_OFF        0x1d2a458u   /* stock PE entry RVA == our blob */
-#define GSPE_OFF       0x0200000u   /* GSPE manifest + raw Mach-O (~16.0 MiB) */
+#define GSPE_OFF       0x0800000u   /* GSPE manifest + raw Mach-O (~16.0 MiB) —
+                                       the mkpe-image.sh splice point on the AVB
+                                       vehicle (was 0x200000, the dead bare-v4
+                                       big-vehicle offset) */
 #define PRAM_OFF       0x1b00000u   /* XNU panic-log target, 512 KiB */
 #define STACK_TOP_OFF  0x1c40000u
 #define IMG_SIZE       0x22e7a00u   /* stock PE SizeOfImage — vehicle length */
@@ -329,16 +332,20 @@ static int try_rw(uint64_t a)
  * ===================================================================== */
 struct gspe_seg { uint64_t vmaddr, vmsize, fileoff, filesize; };
 struct gspe_hdr {
-    char     magic[8];        /* "GSPE01\0\0" */
-    uint32_t hdr_size;        /* offsetof(segs) */
+    char     magic[8];        /* "GSPE01\0\0" (v1, 48) / "GSPE02\0\0" (v2, 64) */
+    uint32_t hdr_size;        /* offsetof(segs): 48 (v1) or 64 (v2) */
     uint32_t nsegs;
     uint64_t kvb;             /* must equal KVB */
     uint64_t entry_va;        /* LC_UNIXTHREAD pc */
     uint32_t kernel_size;
     uint32_t reserved;
     uint64_t stub_slot_va;    /* XNULDRST slot ("XNULDRST" magic quad), 0 = none */
+    uint64_t ramdisk_off;     /* v2: offset from blob start, 8-aligned, 0 = none */
+    uint64_t ramdisk_size;    /* v2: raw length; the loader carries the 16K-
+                                 aligned span up to the window */
     /* struct gspe_seg segs[nsegs]; */
     /* uint8_t kernel[kernel_size]; */
+    /* uint8_t pad to 8; uint8_t ramdisk[ramdisk_size] at ramdisk_off (v2) */
 };
 
 /* =====================================================================
@@ -724,8 +731,25 @@ static const struct gspe_hdr *gspe_check(uint64_t a)
     if (fault_count() != c0) return 0;
     if (m0 != 0x45505347u) return 0;                 /* "GSPE" LE */
     const struct gspe_hdr *h = (const struct gspe_hdr *)(uintptr_t)a;
+    /* v1 ("GSPE01", 48-byte header) still parses so old committed images
+     * boot; v2 ("GSPE02") carries the ramdisk record and must be 64. */
+    int v2 = (h->magic[5] == '2');
+    if (h->magic[4] != '0' || (h->magic[5] != '1' && !v2)) return 0;
+    if (h->hdr_size != (uint32_t)(v2 ? 64 : 48)) return 0;
     if (h->kvb != KVB || h->nsegs == 0 || h->nsegs > 32 ||
         h->kernel_size == 0 || h->kernel_size > 0x1200000u) return 0;
+    if (v2) {
+        uint64_t body = 64ull + h->nsegs * 32ull + h->kernel_size;
+        if (h->ramdisk_size > 0x10000000ull) return 0;
+        if (h->ramdisk_off == 0) {
+            if (h->ramdisk_size != 0) return 0;      /* 0 off => 0 size */
+        } else {
+            /* ramdisk must start at/after the kernel body and end inside a
+             * sane blob span (512 MiB cap, mirroring the kernel cap) */
+            if (h->ramdisk_off < body) return 0;
+            if (h->ramdisk_off + h->ramdisk_size > 0x20000000ull) return 0;
+        }
+    }
     return h;
 }
 
@@ -807,7 +831,12 @@ static const struct gspe_hdr *gspe_find(uint64_t dtb_pa)
         }
     }
     if (h) {
-        uint64_t body = 48ull + h->nsegs * 32ull + h->kernel_size;
+        /* span must cover the ramdisk too (v2) so the window picker keeps
+         * excluding the whole GSPE source region. Gate on hdr_size: on a v1
+         * blob these offsets hold segs[0], not the ramdisk record. */
+        uint64_t body = (uint64_t)h->hdr_size + h->nsegs * 32ull + h->kernel_size;
+        if (h->hdr_size == 64 && h->ramdisk_size)
+            body = h->ramdisk_off + h->ramdisk_size;
         g_gspe_lo = (uint64_t)(uintptr_t)h;
         g_gspe_hi = g_gspe_lo + body;
     }
