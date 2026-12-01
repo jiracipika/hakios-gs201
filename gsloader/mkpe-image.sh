@@ -9,7 +9,7 @@
 #   +0x1c40000  stack top   (256 KiB down)
 #   +0x1d2a458  m2ld.bin    (our loader, at the stock AddressOfEntryPoint)
 # pram (XNU panic log, 512 KiB) is NOT in the image: m2ld places it at DRAM
-# 0xfd770000, in the tail of the ramoops pmsg zone, so it survives reset.
+# 0xfd780000, in the tail of the ramoops pmsg zone, so it survives reset.
 # then lz4-legacy compress and splice into the stock 64MB AVB container
 # (same recipe as mkboot-gs201.sh) and verify the chain end to end.
 #
@@ -62,7 +62,7 @@ else
 fi
 GSPE_SZ=$(wc -c < "$T/gspe.bin")
 GSPE_END=$((GSPE_OFF + GSPE_SZ))
-# pram no longer lives in the image (m2ld puts it at DRAM 0xfd770000); the
+# pram no longer lives in the image (m2ld puts it at DRAM 0xfd780000); the
 # GSPE blob must still stay clear of the EL1 L1 table / stack region
 [ "$GSPE_END" -le $((0x1c00000)) ] || { echo "GSPE ($GSPE_SZ B) overruns L1/stack region at 0x1c00000"; exit 1; }
 ENTRY=$(sed -n 's/.*entry=0x\([0-9a-f]*\).*/\1/p' "$T/gspe.info" | head -1)

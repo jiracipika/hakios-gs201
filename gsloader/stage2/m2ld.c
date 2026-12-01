@@ -9,7 +9,7 @@
  * boot_args.virtBase), arms a calibrated ~45 s watchdog window, and jumps.
  *
  * Observability contract (eyes-free): every step lands in the ramoops console
- * zone at 0xfd3ff000 (cleaned to DRAM so it survives the reset) plus a distinct
+ * zone at 0xfd400000 (cleaned to DRAM so it survives the reset) plus a distinct
  * post-jump timing band. Fault vectors (m2ld.S) skip+log aborts, so probes of
  * unmapped space are recoverable and visible.
  *
@@ -34,18 +34,25 @@ static size_t strlen(const char *s);
                                        vehicle (was 0x200000, the dead bare-v4
                                        big-vehicle offset) */
 /* XNU panic-log target (pram), 512 KiB, in the tail of the ramoops pmsg
- * zone (0xfd5ff000..0xfd7ff000 — the plog mirror keeps its head 0x40000, so
+ * zone (0xfd600000..0xfd800000 — the plog mirror keeps its head 0x40000, so
  * no overlap). Post-reset it reads back as a pstore pmsg file. It can never
  * sit inside an XNU window: low-bank windows are capped at XNU_MEM_TOP
- * 0xf0000000 and the high-bank candidate ends at 0x8c0000000. */
-#define PRAM_PA        0xfd770000ull
+ * 0xf0000000 and the high-bank candidate ends at 0x8c0000000.
+ * Layout provenance (2026-12-01, BP4A.251205.006): ABL patches the DT
+ * ramoops node at boot, so the effective zones are console 0xfd400000 +
+ * pmsg 0xfd600000 (2 MiB each, seen as OrangeFox's runtime ramoops params);
+ * the stock DT source node (ramoops@95200000, vendor_kernel_boot) is the
+ * pre-patch value. The old 0xfd3ff000/0xfd5ff000 bases were the previous
+ * firmware's layout — logs written there are invisible to this firmware. */
+#define PRAM_PA        0xfd780000ull
 #define STACK_TOP_OFF  0x1c40000u
 #define IMG_SIZE       0x22e7a00u   /* stock PE SizeOfImage — vehicle length */
 
 /* ---- gs201 MMIO (identity under ABL's map) ---- */
-#define PLOG_BASE      0xfd3ff000ull  /* ramoops console zone (2 MiB) */
-#define PMSG_BASE      0xfd5ff000ull  /* ramoops pmsg zone (2 MiB) — the
-                                         one whose pstore file TWRP exposes */
+#define PLOG_BASE      0xfd400000ull  /* ramoops console zone (2 MiB) */
+#define PMSG_BASE      0xfd600000ull  /* ramoops pmsg zone (2 MiB) — the
+                                         one whose pstore file recovery
+                                         (OrangeFox/TWRP) reliably exposes */
 #define PLOG_SIG       0x43474244u   /* "DBGC" */
 #define PLOG_CAP       (256u * 1024u)
 #define FB_BASE        0xfac00000ull
@@ -79,11 +86,11 @@ static size_t strlen(const char *s);
 #define XNU_WINDOW_TAIL 0x4400000ull          /* span + DT + boot_args + slack */
 
 /* =====================================================================
- * plog — ramoops writer, MIRRORED into both the console zone (0xfd3ff000,
- * adopted by Android's kernel console) and the pmsg zone (0xfd5ff000 —
- * readable from TWRP as pmsg-ramoops-0, the only zone it exposes). Writes
- * a valid persistent_ram_buffer header so the next kernel ADOPTS the ring
- * and appends after our text instead of overwriting it.
+ * plog — ramoops writer, MIRRORED into both the console zone (0xfd400000,
+ * adopted by Android's kernel console) and the pmsg zone (0xfd600000 —
+ * readable from recovery as pmsg-ramoops-0, the only zone it reliably
+ * exposes). Writes a valid persistent_ram_buffer header so the next kernel
+ * ADOPTS the ring and appends after our text instead of overwriting it.
  * ===================================================================== */
 #define PROBE_SENT 0xa5a5deadbeef5a5aULL
 static uint64_t fault_count(void);              /* defined below */
