@@ -216,7 +216,10 @@ static uint64_t fault_count(void)
  * the post-run reset in recovery keeps Android's logd from wrapping the
  * ramoops rings, so the TWRP read is clean.
  */
-static void preset_recovery_mode(void)
+/* v15 hands-off-policy keepers: never called on any path today, kept as the
+ * documented recipes (the SMC itself resets fast — see WATCHDOG POLICY v15).
+ * unused-attribute keeps the build warning-free so a NEW warning stands out. */
+__attribute__((unused)) static void preset_recovery_mode(void)
 {
     uint64_t x0 = 0x82000504ull, x1 = 0xffull, x2 = 0;
     __asm__ volatile("smc #0"
@@ -251,7 +254,7 @@ static void wdt_stop(uint64_t base)
 }
 
 /* enable the PMU counter gates (s3c2410_wdt QUIRK_HAS_PMU_CNT_EN) */
-static void wdt_pmu_enable(void)
+__attribute__((unused)) static void wdt_pmu_enable(void)
 {
     uint32_t v = rd32(PMU_BASE + PMU_CL0_CNT_EN);
     wr32(PMU_BASE + PMU_CL0_CNT_EN, v | (1u << 8));
@@ -274,7 +277,7 @@ static void wdt_arm_instant(uint64_t base)
 
 /* Count-only for ~1 s on CL0's counter at the fast tick to derive the real
  * PCLK; falls back to 24.576 MHz. WTCNT is 16-bit: start from 0xFFFF. */
-static uint64_t wdt_calibrate(void)
+__attribute__((unused)) static uint64_t wdt_calibrate(void)
 {
     wdt_stop(WDT_CL0);
     wr32(WDT_CL0 + 0x04, 0xffff);
