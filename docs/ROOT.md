@@ -209,7 +209,7 @@ mk-jb.sh, notes):
     `/chosen/linux,initrd-start/end`, or a DRAM scan;
   - picks an XNU physical window `{img_end, +64 MB, 0x880000000}` with
     probe-based `window_ok()`; low windows are capped at `XNU_MEM_TOP
-    0xf0000000` (keeps framebuffer `0xfac00000` and ramoops `0xfd3ff000` out);
+    0xf0000000` (keeps framebuffer `0xfac00000` and ramoops `0xfd400000` out);
   - copies the kernel segments, builds an **Apple DT** and **boot_args**,
     registers the XNULDRST return stub, arms the watchdog, jumps.
 - **Option (a) is implemented** (2026-11-30, commits `cdd3e6b`..`d64b649` +
@@ -229,10 +229,14 @@ mk-jb.sh, notes):
     `ranges` switched to an identity map so `gic reg` = physical; default
     stays `0x10400000` if neither probe passes (`gic base=default`);
   - **pram moved** from the in-image `PRAM_OFF 0x1b00000` to **DRAM
-    `0xfd770000`** (512 KiB, tail of the ramoops pmsg zone
-    0xfd5ff000..0xfd7ff000, no overlap with the plog mirror), so XNU panic
-    logs survive reset and read back from TWRP pstore; the GSPE blob must
-    now stay under `0x1c00000` (L1 table / stack region);
+    `0xfd780000`** (512 KiB, tail of the ramoops pmsg zone
+    0xfd600000..0xfd800000, no overlap with the plog mirror), so XNU panic
+    logs survive reset and read back from recovery pstore; the GSPE blob must
+    now stay under `0x1c00000` (L1 table / stack region). The plog/pram
+    bases follow the ABL-patched ramoops layout (console `0xfd400000`, pmsg
+    `0xfd600000`, 2 MiB each — re-verified on BP4A.251205.006 via OrangeFox
+    runtime params 2026-12-01; the pre-firmware bases 0xfd3ff000/0xfd5ff000
+    were invisible to the current bootloader);
   - `GSPE_OFF` restored to `0x800000`: `6ec43a9` had left m2ld.c at the dead
     bare-v4 big-vehicle offset `0x200000` while every AVB vehicle since
     splices at `0x800000` — in-image discovery works again (it silently fell
