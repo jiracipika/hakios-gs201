@@ -503,7 +503,8 @@ static void build_nvram_image(uint8_t *image)
 }
 
 static uint32_t build_apple_dt(uint64_t dt_pa, uint64_t pb, uint64_t memsize,
-                               uint64_t mpidr, uint64_t cntfrq, uint64_t pram_pa)
+                               uint64_t mpidr, uint64_t cntfrq, uint64_t pram_pa,
+                               uint64_t rd_pa, uint64_t rd_span)
 {
     struct dt_writer w = { .base = (uint8_t *)(uintptr_t)dt_pa,
                            .cur = (uint8_t *)(uintptr_t)dt_pa, .depth = 0 };
@@ -552,6 +553,15 @@ static uint32_t build_apple_dt(uint64_t dt_pa, uint64_t pb, uint64_t memsize,
     dt_prop_u32(&w, "nvram-current-bank", 0);
     dt_prop(&w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
     dt_end(&w);
+
+    /* the ramdisk as md0 (upstream loader.c l.3284-3298 shape): payload is
+     * u64[2] {physical address, size}; only when one was carried */
+    if (rd_span) {
+        uint64_t rd_reg[2] = { rd_pa, rd_span };
+        dt_begin(&w, "memory-map");
+        dt_prop(&w, "RAMDisk", rd_reg, sizeof(rd_reg));
+        dt_end(&w);
+    }
 
     dt_begin(&w, "defaults");
     dt_prop_u32(&w, "kern.vm_compressor", 2);
@@ -700,9 +710,10 @@ static uint64_t vm_hi_g = KVB + 0x42d9b10ull;   /* ...and vm_hi from the build *
 
 static int window_ok(uint64_t pb, uint64_t span)
 {
-    (void)span;
+    /* span = (vm_hi-KVB) + 2 MiB slack + rd_span: probe the whole thing,
+     * the ramdisk tail included (arg unused before the ramdisk existed) */
     uint64_t lo = pb + (vm_lo_g - KVB);
-    uint64_t hi = pb + (vm_hi_g - KVB) + 0x200000;
+    uint64_t hi = pb + span;
     if (pb & 0x1fffff) return 0;
     if (hi >= mem_top_for(pb)) return 0;
     if (g_gspe_hi > g_gspe_lo &&
@@ -916,7 +927,11 @@ void m2ld_main(uint64_t ax0, uint64_t ax1, uint64_t self, uint64_t mpidr,
     }
 
     /* ---- XNU phys window (ladder; everything is probed, nothing assumed) ---- */
-    uint64_t span = (vm_hi - KVB) + 0x200000;   /* kernel + DT + args + slack */
+    /* ramdisk span must be known BEFORE the window pick so the probe covers
+     * it; v1 images have no record (offsets hold segs[0] there) */
+    uint64_t rd_span = (h->hdr_size == 64 && h->ramdisk_size)
+                       ? (h->ramdisk_size + 0x3fff) & ~0x3fffull : 0;
+    uint64_t span = (vm_hi - KVB) + 0x200000 + rd_span;  /* kernel + rd + DT + args + slack */
     /* Big vehicle (128 MiB image): the whole XNU window fits INSIDE the
        decompressed buffer — mapped by construction, probe as a formality.
        pb = img+0x2400000 puts the 48 MiB prelink gap over filler and the
@@ -968,12 +983,24 @@ void m2ld_main(uint64_t ax0, uint64_t ax1, uint64_t self, uint64_t mpidr,
         plog_sync();
     }
 
-    /* ---- Apple DT + boot_args after the kernel ---- */
+    /* ---- Apple DT + boot_args after the kernel (+ ramdisk) ---- */
     uint64_t kern_hi = (vm_hi + slide + PAGE16K - 1) & ~(PAGE16K - 1);
+    uint64_t rd_pa = 0;
+    if (rd_span) {
+        /* carry the ramdisk into the window: first 16K-aligned space above
+         * the kernel, below the DT/boot_args/topOfKernelData (the static-
+         * mapping rule every upstream loader follows) */
+        rd_pa = kern_hi;
+        memset((void *)(uintptr_t)rd_pa, 0, rd_span);
+        memcpy((void *)(uintptr_t)rd_pa, kfile + h->ramdisk_off, h->ramdisk_size);
+        plog_str("ramdisk "); plog_hex(rd_pa);
+        plog_str(" +");       plog_hex(rd_span);
+    }
     uint64_t pram_pa = g_img_base + PRAM_OFF;
     memset((void *)(uintptr_t)pram_pa, 0, 0x80000);
-    uint64_t dt_pa = kern_hi;
-    uint32_t dt_len = build_apple_dt(dt_pa, pb, memsize, mpidr, frq, pram_pa);
+    uint64_t dt_pa = kern_hi + rd_span;
+    uint32_t dt_len = build_apple_dt(dt_pa, pb, memsize, mpidr, frq, pram_pa,
+                                     rd_pa, rd_span);
     uint64_t ba_pa = (dt_pa + dt_len + PAGE16K - 1) & ~(PAGE16K - 1);
     uint64_t top = ba_pa + PAGE16K;
 
@@ -994,8 +1021,13 @@ void m2ld_main(uint64_t ax0, uint64_t ax1, uint64_t self, uint64_t mpidr,
     ba->video.v_width = FB_W;
     ba->video.v_height = FB_H;
     ba->video.v_depth = 32;
-    static const char cmdline[] = "debug=0x8 cpus=1 ";
-    memcpy(ba->commandLine, cmdline, sizeof(cmdline));
+    /* rd=md0 only when a ramdisk was carried (IOFindBSDRoot: rd=mdN roots on
+     * the memory device, no filesystem-kext wait); bare literal otherwise so
+     * old GSPE01 images boot exactly as before */
+    static const char cmdline_rd[] = "debug=0x8 cpus=1 rd=md0 ";
+    static const char cmdline[]    = "debug=0x8 cpus=1 ";
+    const char *cl = rd_span ? cmdline_rd : cmdline;
+    memcpy(ba->commandLine, cl, strlen(cl) + 1);
 
     plog_str("dt@");    plog_hex(dt_pa);
     plog_str(" len=");  plog_dec(dt_len);
