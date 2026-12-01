@@ -204,35 +204,47 @@ mk-jb.sh, notes):
 
 ## 2. Where panther stands right now (verified local state)
 
-- Loader = `devices/panther/gsloader/stage2/m2ld.c` (M2 loader on the PE
-  vehicle). It already:
+- Loader = `gsloader/stage2/m2ld.c` (M2 loader on the PE vehicle). It already:
   - finds the GSPE blob (manifest + raw XNU Mach-O) via in-image splice, FDT
-    `/chosen/linux,initrd-start/end`, or a DRAM scan (l.687-771);
+    `/chosen/linux,initrd-start/end`, or a DRAM scan;
   - picks an XNU physical window `{img_end, +64 MB, 0x880000000}` with
     probe-based `window_ok()`; low windows are capped at `XNU_MEM_TOP
-    0xf0000000` (keeps framebuffer `0xfac00000` and ramoops `0xfd3ff000` out)
-    — l.60-64, l.843-859;
-  - copies the kernel segments, builds an **Apple DT** and **boot_args**
-    (l.893-920), registers the XNULDRST return stub, arms the watchdog,
-    jumps.
-- What m2ld does **not** do yet (the exact delta for option (a)):
-  - `build_apple_dt()` (l.481-579) has **no `memory-map` node** — no
-    `RAMDisk`/`RAMDisk1` properties;
-  - the command line is `"debug=0x8 cpus=1 "` (l.919) — **no `rd=md0`**;
-  - the GSPE format (`mkpe-manifest.py`, mirrored in m2ld.c l.313-325) has
-    **one record: the kernel** (u32 `kernel_size`, cap `0x1200000` in
-    `gspe_check` l.683). No ramdisk record.
-- Delivery: `mkpe-bare.sh` — bare boot-image v4, kernel stream = full stock +
-  m2ld@AEP (ABL tolerates ≤64 KB of kernel modification; bigger always dies —
-  M2-PLAN "The ABL gate"), **ramdisk field = the GSPE blob, raw**
-  (`RD_RAW=1` default "so the GSPE magic survives the loader's DRAM scan").
-  Total proven: 33 MB (`panther-boot-bare-rd.img`). M2-PLAN: "ramdisk_size is
-  unconstrained; multi-MB payloads fine" — **UNVERIFIED above the ~64 MB
-  boot-image scale and against `fastboot` max-download on panther** (check
-  `fastboot getvar max-download-size` before planning anything >100 MB).
+    0xf0000000` (keeps framebuffer `0xfac00000` and ramoops `0xfd3ff000` out);
+  - copies the kernel segments, builds an **Apple DT** and **boot_args**,
+    registers the XNULDRST return stub, arms the watchdog, jumps.
+- **Option (a) is implemented** (2026-11-30, commits `cdd3e6b`..`d64b649` +
+  docs; UNVERIFIED on hardware — every bullet below is host-verified only):
+  - GSPE **v2** ("GSPE02", 64-byte header): optional **ramdisk record**
+    (u64 `ramdisk_off`/`ramdisk_size`, 8-aligned offset after the kernel
+    bytes); v1 "GSPE01" 48-byte images still parse; `mkpe-manifest.py` takes
+    the ramdisk as `argv[1]` and prints a `rd=<off> +<size>` info line;
+    `mkpe-image.sh RD=<file>` packs and dd/cmp-verifies it (`rd OK +<size>`);
+  - the loader **carries the ramdisk** into the window at `kern_hi` (16K-
+    aligned, below DT/boot_args/`topOfKernelData`), declares it as
+    `/memory-map`/`RAMDisk` = u64[2]{pa, span} next to `chosen`, and passes
+    `rd=md0` on the command line (bare `debug=0x8 cpus=1 ` when no ramdisk);
+  - the **GICD base is probed** (`GICD_PIDR2` archrev via a fault-tolerant
+    read): candidates `0x10400000` (old t8015-map hardcode) vs `0x5880000`
+    (stock gs201 `interrupt-controller@5880000`, dtb/FACTS.md); arm-io
+    `ranges` switched to an identity map so `gic reg` = physical; default
+    stays `0x10400000` if neither probe passes (`gic base=default`);
+  - **pram moved** from the in-image `PRAM_OFF 0x1b00000` to **DRAM
+    `0xfd770000`** (512 KiB, tail of the ramoops pmsg zone
+    0xfd5ff000..0xfd7ff000, no overlap with the plog mirror), so XNU panic
+    logs survive reset and read back from TWRP pstore; the GSPE blob must
+    now stay under `0x1c00000` (L1 table / stack region);
+  - `GSPE_OFF` restored to `0x800000`: `6ec43a9` had left m2ld.c at the dead
+    bare-v4 big-vehicle offset `0x200000` while every AVB vehicle since
+    splices at `0x800000` — in-image discovery works again (it silently fell
+    back to the full-bank DRAM scan since `6ec43a9`).
+- Delivery (current carrier): `mkpe-image.sh` — the AVB-container vehicle
+  (full stock kernel decompressed + GSPE02 at +0x800000 + m2ld@AEP,
+  lz4-legacy into the 64 MB container, CHAIN-verified). `mkpe-bare.sh` (bare
+  boot-image v4, GSPE in its ramdisk field at +0x200000 of a 128 MB vehicle)
+  is the dead v14 lineage and keeps its own offsets.
 - Where ABL puts the initramfs is being mapped right now by
   `stage2/m8rd.S` (band-encoded DRAM scanner for the lz4/GSPE magics);
-  m2ld prefers the FDT `/chosen/linux,initrd-*` values (l.695-746).
+  m2ld prefers the FDT `/chosen/linux,initrd-*` values.
 - Stock-tree facts we will need (`devices/panther/dtb/FACTS.md`):
   UART0 `0x10A00000` (`earlycon=exynos4210`), kernel_loadaddr `0x10008000`,
   ramdisk_loadaddr `0x11000000`, dtb `0x11f00000`, RAM base `0x880000000`,
@@ -356,7 +368,13 @@ Full step list in section 4. Key constraints:
 
 ## 4. Option (a) — concrete step list (smallest delta from today's loader)
 
-Everything is in `devices/panther/gsloader/`. No shared-file kernel changes.
+Status: steps 1-6 implemented in `cdd3e6b` (GSPE02), `8d5e8f0` (md0 carry),
+`7930d0b` (GIC probe), `d64b649` (pram) + this docs commit; steps 7-8 pending
+a phone run. Everything below is UNVERIFIED on hardware until then.
+
+Everything is in `gsloader/` (the repo is flat; the old
+`devices/panther/...` paths in this section are stale). No shared-file
+kernel changes.
 
 1. **GSPE v2 — add a ramdisk record.**
    - `mkpe-manifest.py`: bump magic to `GSPE02`, extend the header by 16
