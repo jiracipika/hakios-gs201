@@ -33,7 +33,12 @@ static size_t strlen(const char *s);
                                        the mkpe-image.sh splice point on the AVB
                                        vehicle (was 0x200000, the dead bare-v4
                                        big-vehicle offset) */
-#define PRAM_OFF       0x1b00000u   /* XNU panic-log target, 512 KiB */
+/* XNU panic-log target (pram), 512 KiB, in the tail of the ramoops pmsg
+ * zone (0xfd5ff000..0xfd7ff000 — the plog mirror keeps its head 0x40000, so
+ * no overlap). Post-reset it reads back as a pstore pmsg file. It can never
+ * sit inside an XNU window: low-bank windows are capped at XNU_MEM_TOP
+ * 0xf0000000 and the high-bank candidate ends at 0x8c0000000. */
+#define PRAM_PA        0xfd770000ull
 #define STACK_TOP_OFF  0x1c40000u
 #define IMG_SIZE       0x22e7a00u   /* stock PE SizeOfImage — vehicle length */
 
@@ -1043,7 +1048,7 @@ void m2ld_main(uint64_t ax0, uint64_t ax1, uint64_t self, uint64_t mpidr,
         plog_str("ramdisk "); plog_hex(rd_pa);
         plog_str(" +");       plog_hex(rd_span);
     }
-    uint64_t pram_pa = g_img_base + PRAM_OFF;
+    uint64_t pram_pa = PRAM_PA;
     memset((void *)(uintptr_t)pram_pa, 0, 0x80000);
     uint64_t dt_pa = kern_hi + rd_span;
     uint64_t gicd = gicd_base();   /* probe before any DT bytes are written */
@@ -1085,10 +1090,12 @@ void m2ld_main(uint64_t ax0, uint64_t ax1, uint64_t self, uint64_t mpidr,
     plog_sync();
 
     /* ---- clean everything we wrote that XNU will read ---- */
-    m2ld_clean(pb, top - pb);                 /* kernel + DT + boot_args */
+    m2ld_clean(pb, top - pb);                 /* kernel + ramdisk + DT + boot_args */
     m2ld_clean(g_img_base + GSPE_OFF, 0x1000);
     m2ld_clean(pram_pa, 0x80000);
-    m2ld_clean(g_img_base + PRAM_OFF - 0x80000, STACK_TOP_OFF - PRAM_OFF + 0x80000);
+    /* used to be [pram-0x80000, stack_top): the in-image pram went away, but
+     * the range also covered the EL1 L1 table and our stack — keep those */
+    m2ld_clean(g_img_base + L1_TABLE_OFF, STACK_TOP_OFF - L1_TABLE_OFF);
     m2ld_clean(PLOG_BASE, 0x40000);
     m2ld_clean(PMSG_BASE, 0x40000);
     plog_faults("post-clean");
